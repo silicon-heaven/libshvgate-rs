@@ -6,6 +6,7 @@ use shvclient::appnodes::DOT_APP_METHODS;
 use shvclient::clientnode::{Method, RequestHandlerResult, SIG_CHNG, StaticNode, err_unresolved_request};
 use shvclient::shvproto::{DateTime, RpcValue};
 use shvrpc::metamethod::{AccessLevel, MetaMethod, Flags as MetaMethodFlags};
+use shvrpc::rpc::ShvRI;
 use shvrpc::rpcmessage::{RpcError, RpcErrorCode};
 use shvrpc::util::children_on_path;
 use shvrpc::{RpcMessage, RpcMessageMetaTags as _};
@@ -27,6 +28,8 @@ pub(crate) async fn rpc_handler(
 
     // .history methods
     const METH_GET_SNAPSHOT: &str = "getSnapshot";
+    const SNAPSHOT_PARAM_TIME: i32 = 1;
+    const SNAPSHOT_PARAM_RI: i32 = 2;
 
     let path = rq.shv_path().map_or_else(String::new, String::from);
     let method = Method::from_request(&rq);
@@ -71,20 +74,46 @@ pub(crate) async fn rpc_handler(
         }
         NodeType::DotHistory => {
             const METHODS: &[MetaMethod] = &[
-                MetaMethod::new_static(METH_GET_SNAPSHOT, MetaMethodFlags::None, AccessLevel::Read, "Null", "List", &[], ""),
+                MetaMethod::new_static(METH_GET_SNAPSHOT, MetaMethodFlags::None, AccessLevel::Read, "IMap|Null", "List", &[], ""),
             ];
             match method {
                 Method::Dir(dir) => dir.resolve(METHODS),
                 Method::Ls(ls) => ls.resolve(METHODS, async move || Ok(vec![".files".into()])),
                 Method::Other(m) if m.method() == METH_GET_SNAPSHOT => {
                     m.resolve(METHODS, async move || {
-                        if param.is_some_and(|rv| !rv.is_null()) {
-                            return Err(RpcError::new(RpcErrorCode::InvalidParam, "This implementation of getSnapshot does not support any parameters."));
-                        }
+                        let ri_glob = if let Some(param) = param.as_ref().filter(|p| !p.is_null()) {
+                            if !param.is_imap() {
+                                return Err(RpcError::new(RpcErrorCode::InvalidParam, "getSnapshot expects an IMap or null."));
+                            }
+                            let params = param.as_imap();
+                            if params.get(&SNAPSHOT_PARAM_TIME).is_some_and(|time| !time.is_null()) {
+                                return Err(RpcError::new(RpcErrorCode::NotImplemented, "getSnapshot does not support a non-null Time parameter."));
+                            }
+                            if params.keys().any(|&key| !matches!(key, SNAPSHOT_PARAM_TIME | SNAPSHOT_PARAM_RI)) {
+                                return Err(RpcError::new(RpcErrorCode::InvalidParam, "getSnapshot only accepts Time (1) and Ri (2)."));
+                            }
+                            params.get(&SNAPSHOT_PARAM_RI)
+                                .filter(|ri| !ri.is_null())
+                                .map(|value| {
+                                    ShvRI::try_from(value)
+                                        .map_err(|err| RpcError::new(RpcErrorCode::InvalidParam, err))?
+                                        .to_glob()
+                                        .map_err(|err| RpcError::new(RpcErrorCode::InvalidParam, err))
+                                })
+                                .transpose()?
+                        } else {
+                            None
+                        };
                         let ts = DateTime::now();
                         let snapshot = gate_ctx.get_snapshot_values();
                         Ok(snapshot
                             .into_iter()
+                            .filter(|(path, method, _)| {
+                                ri_glob.as_ref().is_none_or(|glob| {
+                                    ShvRI::from_path_method_signal(path, method, Some(SIG_CHNG))
+                                        .is_ok_and(|ri| glob.match_shv_ri(&ri))
+                                })
+                            })
                             .map(|(path, method, value)| to_snapshot_entry(ts, path, method, value))
                             .collect::<Vec<_>>()
                         )
