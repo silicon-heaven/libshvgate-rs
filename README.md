@@ -1,5 +1,7 @@
 # libshvgate-rs
 
+[![dependency status](https://deps.rs/repo/github/silicon-heaven/libshvgate-rs/status.svg)](https://deps.rs/repo/github/silicon-heaven/libshvgate-rs)
+
 ## Running the example
 
 Set `BROKER_URL` env variable and run the example, e.g.:
